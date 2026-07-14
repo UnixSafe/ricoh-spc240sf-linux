@@ -15,6 +15,7 @@
  */
 
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -310,6 +311,166 @@ static const uint8_t BAYER8[8][8] = {
     {63, 31, 55, 23, 61, 29, 53, 21},
 };
 
+/* The Ricoh macOS driver ships one binary screening table per toner.  A
+ * screen file starts with a NUL-terminated ASCII header:
+ *
+ *     1 <width> <height> 8 1\0
+ *
+ * It is followed by width*height entries of 32 bytes each.  Each entry is
+ * a 256-bit mask: bit N says whether that screen cell is marked for input
+ * coverage N.  Keeping this representation (rather than reducing it to a
+ * tone curve) preserves both the vendor density response and dot geometry.
+ * These files are optional and are never embedded in this clean-room
+ * filter; the installer may extract them from a user-supplied Ricoh driver.
+ */
+typedef struct {
+    uint8_t *levels;
+    unsigned width;
+    unsigned height;
+} ricoh_screen_t;
+
+typedef struct {
+    ricoh_screen_t c;
+    ricoh_screen_t m;
+    ricoh_screen_t y;
+    ricoh_screen_t k;
+    int enabled;
+} ricoh_screen_set_t;
+
+static void ricoh_screen_free(ricoh_screen_t *screen)
+{
+    free(screen->levels);
+    memset(screen, 0, sizeof(*screen));
+}
+
+static void ricoh_screen_set_free(ricoh_screen_set_t *set)
+{
+    ricoh_screen_free(&set->c);
+    ricoh_screen_free(&set->m);
+    ricoh_screen_free(&set->y);
+    ricoh_screen_free(&set->k);
+    set->enabled = 0;
+}
+
+static int ricoh_screen_load_file(const char *path, ricoh_screen_t *screen)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return 0;
+
+    char header[80];
+    size_t header_len = 0;
+    int ch;
+    while (header_len + 1 < sizeof(header) && (ch = fgetc(fp)) != EOF) {
+        header[header_len++] = (char)ch;
+        if (ch == '\0')
+            break;
+    }
+    if (header_len == 0 || header[header_len - 1] != '\0') {
+        fclose(fp);
+        return 0;
+    }
+
+    unsigned version, width, height, levels_bits, output_bits;
+    if (sscanf(header, "%u %u %u %u %u", &version, &width, &height,
+               &levels_bits, &output_bits) != 5 ||
+        version != 1 || levels_bits != 8 || output_bits != 1 ||
+        width == 0 || height == 0 || width > 4096 || height > 4096 ||
+        (size_t)width > SIZE_MAX / (size_t)height / 32u) {
+        fclose(fp);
+        return 0;
+    }
+
+    size_t payload_size = (size_t)width * height * 32u;
+    uint8_t *payload = malloc(payload_size);
+    if (!payload) {
+        fclose(fp);
+        return 0;
+    }
+    int valid = fread(payload, 1, payload_size, fp) == payload_size &&
+                fgetc(fp) == EOF;
+    fclose(fp);
+    if (!valid) {
+        free(payload);
+        return 0;
+    }
+
+    screen->levels = payload;
+    screen->width = width;
+    screen->height = height;
+    return 1;
+}
+
+static int ricoh_screen_load_from_dir(const char *dir, const char *name,
+                                      ricoh_screen_t *screen)
+{
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n > 0 && (size_t)n < sizeof(path) &&
+        ricoh_screen_load_file(path, screen))
+        return 1;
+
+    /* Also accept the macOS Resources directory itself. */
+    n = snprintf(path, sizeof(path), "%s/Screens/%s", dir, name);
+    return n > 0 && (size_t)n < sizeof(path) &&
+           ricoh_screen_load_file(path, screen);
+}
+
+static int ricoh_screen_set_load(ricoh_screen_set_t *set)
+{
+    const char *env_dir = getenv("RASTERTODDST_SCREEN_DIR");
+    static const char *default_dirs[] = {
+        "/usr/share/ricoh-spc240sf/screens",
+        "/usr/share/ricoh-spc240sf",
+        NULL,
+    };
+
+    memset(set, 0, sizeof(*set));
+    for (unsigned candidate = 0;; candidate++) {
+        const char *dir;
+        if (env_dir && *env_dir) {
+            if (candidate > 0)
+                break;
+            dir = env_dir;
+        } else {
+            dir = default_dirs[candidate];
+            if (!dir)
+                break;
+        }
+
+        if (ricoh_screen_load_from_dir(dir, "RPSC4SC1_Mac.bin", &set->c) &&
+            ricoh_screen_load_from_dir(dir, "RPSC4SM1_Mac.bin", &set->m) &&
+            ricoh_screen_load_from_dir(dir, "RPSC4SY1_Mac.bin", &set->y) &&
+            ricoh_screen_load_from_dir(dir, "RPSC4SK1_Mac.bin", &set->k)) {
+            set->enabled = 1;
+            fprintf(stderr, "DEBUG: rastertoddst: Ricoh screens enabled from %s\n",
+                    dir);
+            return 1;
+        }
+        ricoh_screen_set_free(set);
+    }
+
+    if (env_dir && *env_dir)
+        fprintf(stderr,
+                "WARNING: rastertoddst: incomplete/invalid Ricoh screen set in %s; using Bayer fallback\n",
+                env_dir);
+    return 0;
+}
+
+static const ricoh_screen_t *ricoh_screen_for_plane(
+    const ricoh_screen_set_t *set, uint8_t id)
+{
+    if (!set->enabled)
+        return NULL;
+    switch (id) {
+        case 'C': return &set->c;
+        case 'M': return &set->m;
+        case 'Y': return &set->y;
+        case 'K': return &set->k;
+        default:  return NULL;
+    }
+}
+
 /* Halftone an 8bpp coverage plane (rows of width 'src_width', stride
  * 'src_stride') into a packed-1bit MSB-first plane of width 'pad_width'
  * padded with zeros (= no ink). 'h' is the band height in scanlines.
@@ -334,7 +495,198 @@ static void halftone_plane(const uint8_t *src, unsigned src_width,
     }
 }
 
+static void halftone_plane_ricoh(const uint8_t *src, unsigned src_width,
+                                 unsigned src_stride, unsigned h,
+                                 unsigned pad_width, unsigned y_offset,
+                                 const ricoh_screen_t *screen, uint8_t *dst)
+{
+    const unsigned dst_stride = pad_width / 8;
+    memset(dst, 0, (size_t)dst_stride * h);
+    for (unsigned y = 0; y < h; y++) {
+        const uint8_t *row = src + (size_t)y * src_stride;
+        uint8_t *drow = dst + (size_t)y * dst_stride;
+        unsigned sy = (y + y_offset) % screen->height;
+        for (unsigned x = 0; x < src_width; x++) {
+            uint8_t level = row[x];
+            unsigned sx = x % screen->width;
+            size_t cell = (size_t)sy * screen->width + sx;
+            uint8_t bits = screen->levels[cell * 32u + (level >> 3)];
+            if (bits & (uint8_t)(0x80u >> (level & 7u)))
+                drow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+        }
+    }
+}
+
 /* --- Plane separation ------------------------------------------------ */
+
+/* LittleCMS is loaded at runtime so systems without the optional Ricoh ICC
+ * profile retain the original dependency-light RGB fallback.  These are the
+ * small ABI declarations used here; their values/signatures are stable in
+ * LittleCMS 2.x. */
+typedef void *lcms_profile_t;
+typedef void *lcms_transform_t;
+typedef unsigned int lcms_u32;
+
+#define LCMS_PT_RGB       4u
+#define LCMS_PT_CMYK      6u
+#define LCMS_COLORSPACE(s) ((lcms_u32)(s) << 16)
+#define LCMS_CHANNELS(c)   ((lcms_u32)(c) << 3)
+#define LCMS_BYTES(b)      ((lcms_u32)(b))
+#define LCMS_TYPE_RGB_8  (LCMS_COLORSPACE(LCMS_PT_RGB)  | LCMS_CHANNELS(3) | LCMS_BYTES(1))
+#define LCMS_TYPE_CMYK_8 (LCMS_COLORSPACE(LCMS_PT_CMYK) | LCMS_CHANNELS(4) | LCMS_BYTES(1))
+#define LCMS_INTENT_PERCEPTUAL 0u
+
+typedef struct {
+    void *library;
+    lcms_profile_t input_profile;
+    lcms_profile_t output_profile;
+    lcms_transform_t transform;
+    lcms_profile_t (*create_srgb_profile)(void);
+    lcms_profile_t (*open_profile)(const char *, const char *);
+    lcms_transform_t (*create_transform)(lcms_profile_t, lcms_u32,
+                                         lcms_profile_t, lcms_u32,
+                                         lcms_u32, lcms_u32);
+    void (*do_transform)(lcms_transform_t, const void *, void *, lcms_u32);
+    void (*delete_transform)(lcms_transform_t);
+    int (*close_profile)(lcms_profile_t);
+} ricoh_color_management_t;
+
+static int load_lcms_symbol(void *library, const char *name,
+                            void *function_slot, size_t slot_size)
+{
+    void *symbol = dlsym(library, name);
+    if (!symbol || slot_size != sizeof(symbol))
+        return 0;
+    memcpy(function_slot, &symbol, sizeof(symbol));
+    return 1;
+}
+
+static void ricoh_color_management_free(ricoh_color_management_t *cm)
+{
+    if (cm->transform && cm->delete_transform)
+        cm->delete_transform(cm->transform);
+    if (cm->input_profile && cm->close_profile)
+        cm->close_profile(cm->input_profile);
+    if (cm->output_profile && cm->close_profile)
+        cm->close_profile(cm->output_profile);
+    if (cm->library)
+        dlclose(cm->library);
+    memset(cm, 0, sizeof(*cm));
+}
+
+static int ricoh_color_management_load(ricoh_color_management_t *cm)
+{
+    const char *env_profile = getenv("RASTERTODDST_COLOR_PROFILE");
+    static const char *default_profiles[] = {
+        "/usr/share/ricoh-spc240sf/RICOH Aficio SP C240SF CS.icc",
+        "/usr/share/ricoh-spc240sf/Ricoh-Aficio-SP-C240SF.icc",
+        "/usr/share/ricoh-spc240sf/color/RICOH Aficio SP C240SF CS.icc",
+        NULL,
+    };
+    const char *profile_path = NULL;
+
+    if (env_profile && *env_profile) {
+        profile_path = env_profile;
+    } else {
+        for (unsigned i = 0; default_profiles[i]; i++) {
+            if (access(default_profiles[i], R_OK) == 0) {
+                profile_path = default_profiles[i];
+                break;
+            }
+        }
+    }
+    memset(cm, 0, sizeof(*cm));
+    if (!profile_path)
+        return 0;
+
+    cm->library = dlopen("liblcms2.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!cm->library)
+        cm->library = dlopen("liblcms2.so", RTLD_NOW | RTLD_LOCAL);
+    if (!cm->library ||
+        !load_lcms_symbol(cm->library, "cmsCreate_sRGBProfile",
+                          &cm->create_srgb_profile,
+                          sizeof(cm->create_srgb_profile)) ||
+        !load_lcms_symbol(cm->library, "cmsOpenProfileFromFile",
+                          &cm->open_profile, sizeof(cm->open_profile)) ||
+        !load_lcms_symbol(cm->library, "cmsCreateTransform",
+                          &cm->create_transform, sizeof(cm->create_transform)) ||
+        !load_lcms_symbol(cm->library, "cmsDoTransform",
+                          &cm->do_transform, sizeof(cm->do_transform)) ||
+        !load_lcms_symbol(cm->library, "cmsDeleteTransform",
+                          &cm->delete_transform, sizeof(cm->delete_transform)) ||
+        !load_lcms_symbol(cm->library, "cmsCloseProfile",
+                          &cm->close_profile, sizeof(cm->close_profile))) {
+        fprintf(stderr,
+                "WARNING: rastertoddst: LittleCMS2 unavailable/incompatible; using RGB fallback\n");
+        ricoh_color_management_free(cm);
+        return 0;
+    }
+
+    cm->input_profile = cm->create_srgb_profile();
+    cm->output_profile = cm->open_profile(profile_path, "r");
+    if (cm->input_profile && cm->output_profile) {
+        cm->transform = cm->create_transform(
+            cm->input_profile, LCMS_TYPE_RGB_8,
+            cm->output_profile, LCMS_TYPE_CMYK_8,
+            LCMS_INTENT_PERCEPTUAL, 0);
+    }
+    if (!cm->transform) {
+        fprintf(stderr,
+                "WARNING: rastertoddst: cannot use Ricoh ICC profile %s; using RGB fallback\n",
+                profile_path);
+        ricoh_color_management_free(cm);
+        return 0;
+    }
+
+    fprintf(stderr, "DEBUG: rastertoddst: Ricoh ICC enabled: %s\n",
+            profile_path);
+    return 1;
+}
+
+static int rgb_to_cmyk_planes_managed(ricoh_color_management_t *cm,
+                                      const uint8_t *src,
+                                      unsigned src_stride,
+                                      unsigned w, unsigned h,
+                                      unsigned channels,
+                                      uint8_t *c, uint8_t *m,
+                                      uint8_t *y, uint8_t *k)
+{
+    if (!cm->transform)
+        return 0;
+
+    uint8_t *rgb_row = channels == 3 ? NULL : malloc((size_t)w * 3u);
+    uint8_t *cmyk_row = malloc((size_t)w * 4u);
+    if ((channels != 3 && !rgb_row) || !cmyk_row) {
+        free(rgb_row);
+        free(cmyk_row);
+        fputs("WARNING: rastertoddst: no memory for ICC conversion; using RGB fallback\n",
+              stderr);
+        return 0;
+    }
+
+    for (unsigned yy = 0; yy < h; yy++) {
+        const uint8_t *input = src + (size_t)yy * src_stride;
+        if (channels != 3) {
+            for (unsigned xx = 0; xx < w; xx++) {
+                rgb_row[xx * 3 + 0] = input[xx * channels + 0];
+                rgb_row[xx * 3 + 1] = input[xx * channels + 1];
+                rgb_row[xx * 3 + 2] = input[xx * channels + 2];
+            }
+            input = rgb_row;
+        }
+        cm->do_transform(cm->transform, input, cmyk_row, w);
+        for (unsigned xx = 0; xx < w; xx++) {
+            size_t dst = (size_t)yy * w + xx;
+            c[dst] = cmyk_row[xx * 4 + 0];
+            m[dst] = cmyk_row[xx * 4 + 1];
+            y[dst] = cmyk_row[xx * 4 + 2];
+            k[dst] = cmyk_row[xx * 4 + 3];
+        }
+    }
+    free(rgb_row);
+    free(cmyk_row);
+    return 1;
+}
 
 /* Extract the i-th channel from a chunky 8bpp row into a contiguous
  * 8bpp single-channel plane. 'channels' is the chunky stride per pixel. */
@@ -443,6 +795,7 @@ typedef struct {
     unsigned       pad_width;
     unsigned       y_offset;    /* absolute y of the band's first line */
     uint8_t        id;          /* 'K' / 'Y' / 'M' / 'C' for debug */
+    const ricoh_screen_t *screen; /* optional exact Ricoh toner screen */
     /* Scratch + output (owned by main thread, reused per band) */
     uint8_t       *halftone;    /* band_byte_stride * BAND_HEIGHT */
     buf_t          out;
@@ -451,8 +804,14 @@ typedef struct {
 static void *plane_worker_fn(void *arg)
 {
     plane_worker_t *w = arg;
-    halftone_plane(w->plane, w->src_width, w->src_stride, w->height,
-                   w->pad_width, w->y_offset, w->halftone);
+    if (w->screen) {
+        halftone_plane_ricoh(w->plane, w->src_width, w->src_stride,
+                             w->height, w->pad_width, w->y_offset,
+                             w->screen, w->halftone);
+    } else {
+        halftone_plane(w->plane, w->src_width, w->src_stride, w->height,
+                       w->pad_width, w->y_offset, w->halftone);
+    }
     jbig_encode(&w->out, w->halftone, w->pad_width, w->height);
     return NULL;
 }
@@ -755,6 +1114,11 @@ int main(int argc, char *argv[])
     char user_code[17];
     opt_value(opts, "UserCode", user_code, sizeof(user_code));
 
+    ricoh_color_management_t color_management;
+    ricoh_color_management_load(&color_management);
+    ricoh_screen_set_t screen_set;
+    ricoh_screen_set_load(&screen_set);
+
     int sent_job_headers = 0;
     unsigned page_index = 0;
     char *pending_duplex_page = NULL;
@@ -815,8 +1179,13 @@ int main(int argc, char *argv[])
             extract_channel(raster, bpl, w, h, 4, 2, planes.y);
             extract_channel(raster, bpl, w, h, 4, 3, planes.k);
         } else if (color && (cs == CUPS_CSPACE_RGB || cs == CUPS_CSPACE_SRGB) && bpp == 24) {
-            rgb_to_cmyk_planes(raster, bpl, w, h,
-                               planes.c, planes.m, planes.y, planes.k);
+            if (!rgb_to_cmyk_planes_managed(&color_management,
+                                            raster, bpl, w, h, 3,
+                                            planes.c, planes.m,
+                                            planes.y, planes.k)) {
+                rgb_to_cmyk_planes(raster, bpl, w, h,
+                                   planes.c, planes.m, planes.y, planes.k);
+            }
         } else if (cs == CUPS_CSPACE_K && bpp == 8) {
             extract_channel(raster, bpl, w, h, 1, 0, planes.k);
         } else if ((cs == CUPS_CSPACE_W || cs == CUPS_CSPACE_SW) && bpp == 8) {
@@ -826,21 +1195,26 @@ int main(int argc, char *argv[])
                 planes.k[i] = (uint8_t)(255u - raster[y * bpl + x]);
             }
         } else if (color && cs == CUPS_CSPACE_RGBA && bpp == 32) {
-            /* Drop alpha then UCR. */
-            uint8_t *rgb = malloc((size_t)w * h * 3);
-            if (!rgb) { fputs("oom rgb\n", stderr); return 1; }
-            for (unsigned yy = 0; yy < h; yy++) {
-                const uint8_t *row = raster + (size_t)yy * bpl;
-                uint8_t *dr = rgb + (size_t)yy * w * 3;
-                for (unsigned xx = 0; xx < w; xx++) {
-                    dr[xx * 3 + 0] = row[xx * 4 + 0];
-                    dr[xx * 3 + 1] = row[xx * 4 + 1];
-                    dr[xx * 3 + 2] = row[xx * 4 + 2];
+            if (!rgb_to_cmyk_planes_managed(&color_management,
+                                            raster, bpl, w, h, 4,
+                                            planes.c, planes.m,
+                                            planes.y, planes.k)) {
+                /* Drop alpha then use the dependency-free UCR fallback. */
+                uint8_t *rgb = malloc((size_t)w * h * 3);
+                if (!rgb) { fputs("oom rgb\n", stderr); return 1; }
+                for (unsigned yy = 0; yy < h; yy++) {
+                    const uint8_t *row = raster + (size_t)yy * bpl;
+                    uint8_t *dr = rgb + (size_t)yy * w * 3;
+                    for (unsigned xx = 0; xx < w; xx++) {
+                        dr[xx * 3 + 0] = row[xx * 4 + 0];
+                        dr[xx * 3 + 1] = row[xx * 4 + 1];
+                        dr[xx * 3 + 2] = row[xx * 4 + 2];
+                    }
                 }
+                rgb_to_cmyk_planes(rgb, w * 3, w, h,
+                                   planes.c, planes.m, planes.y, planes.k);
+                free(rgb);
             }
-            rgb_to_cmyk_planes(rgb, w * 3, w, h,
-                               planes.c, planes.m, planes.y, planes.k);
-            free(rgb);
         } else {
             fprintf(stderr,
                     "rastertoddst: unsupported color space %u (bpp=%u)\n",
@@ -912,6 +1286,8 @@ int main(int argc, char *argv[])
             }
             buf_init(&workers[i].out);
             workers[i].id = plane_id[i];
+            workers[i].screen = ricoh_screen_for_plane(&screen_set,
+                                                        plane_id[i]);
         }
 
         for (unsigned band = 0; band < band_count; band++) {
@@ -994,5 +1370,7 @@ int main(int argc, char *argv[])
 
     cupsRasterClose(ras);
     if (infd != 0) close(infd);
+    ricoh_screen_set_free(&screen_set);
+    ricoh_color_management_free(&color_management);
     return 0;
 }

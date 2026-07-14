@@ -2,7 +2,7 @@
 *% PPD for the Ricoh Aficio SP C240SF on Linux (CUPS) using rastertoddst.
 *% Reverse-engineered DDST/GDI implementation, 2026-05-20.
 *FormatVersion: "4.3"
-*FileVersion: "1.0"
+*FileVersion: "1.1"
 *LanguageVersion: English
 *LanguageEncoding: ISOLatin1
 *PCFileName: "RICOHC24.PPD"
