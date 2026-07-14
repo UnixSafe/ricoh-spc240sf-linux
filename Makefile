@@ -27,6 +27,9 @@ CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
 CFLAGS  += -D_GNU_SOURCE
 LDFLAGS ?=
 
+FILTER_BIN  := rastertoddst
+PPD_FILE    := Ricoh-Aficio_SP_C240SF-rastertoddst.ppd
+
 CUPS_CFLAGS := $(shell cups-config --cflags 2>/dev/null)
 CUPS_LIBS   := $(shell cups-config --image --libs 2>/dev/null)
 ifeq ($(strip $(CUPS_LIBS)),)
@@ -49,9 +52,6 @@ endif
 endif
 JBIG_LIBS   ?= -ljbig
 PTHREAD_LIB := -pthread
-
-FILTER_BIN  := rastertoddst
-PPD_FILE    := Ricoh-Aficio_SP_C240SF-rastertoddst.ppd
 
 .PHONY: all install uninstall deb clean sane
 
