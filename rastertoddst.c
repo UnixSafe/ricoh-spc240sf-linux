@@ -7,7 +7,7 @@
  * proprietary DDST stream to stdout.
  *
  * Stream layout (see DDST_FORMAT.md):
- *   GJET(168) GDIJ(120)  [GDIP(64) [GDIB(32) + K + Y + M + C]*]  JIDG(4)
+ *   GDIJ(120) GJET(168)  [GDIP(64) [GDIB(32) + K + Y + M + C]*]  JIDG(4)
  *
  * All multi-byte header fields are big-endian.
  *
@@ -189,6 +189,14 @@ static uint8_t cups_media_type_to_paper_type(unsigned int cupsMediaType)
     }
 }
 
+/* The macOS filter converts the integer CUPS PageSize (PostScript points) to
+ * micrometres through double precision, rounds to float, then truncates. */
+static uint32_t points_to_microns(unsigned points)
+{
+    float microns = (float)(((double)points / 72.0) * 25.4 * 1000.0);
+    return (uint32_t)microns;
+}
+
 /* --- Byte writers ---------------------------------------------------- */
 
 static void put_be16(uint8_t *p, uint16_t v)
@@ -260,21 +268,33 @@ static void jbig_out_cb(unsigned char *start, size_t len, void *arg)
 
 /* --- JBIG encode one packed-1bit MSB plane --------------------------- */
 
-/* Encodes a w×h 1-bit MSB-first packed bitmap into a BIE. The output
- * is appended to *out. Encoder parameters: order=0x03,
- * options=0x40 (JBG_LRLTWO), L0=256. This matches the macOS driver's
- * djz_Compress invocation for each single-plane band. */
+/* Encodes a w×h 1-bit MSB-first packed bitmap into a BIE. Encoder
+ * parameters: order=0x03, options=0x40 (JBG_LRLTWO), L0=256.
+ *
+ * Ricoh's djz_Compress pads the BID (everything after the 20-byte BIH) to
+ * a multiple of 32 bytes. The padded size is what GDIB must advertise. */
 static void jbig_encode(buf_t *out, uint8_t *plane,
                         unsigned long w, unsigned long h)
 {
     if (w == 0 || h == 0)
         return;
+    size_t start = out->size;
     struct jbg_enc_state enc;
     uint8_t *planes[1] = { plane };
     jbg_enc_init(&enc, w, h, 1, planes, jbig_out_cb, out);
     jbg_enc_options(&enc, 0x03, 0x40, BAND_HEIGHT, 0, 0);
     jbg_enc_out(&enc);
     jbg_enc_free(&enc);
+
+    size_t len = out->size - start;
+    if (len > 20) {
+        size_t bid = len - 20;
+        size_t pad = ((bid + 31u) & ~(size_t)31u) - bid;
+        if (pad) {
+            static const uint8_t zeros[32] = {0};
+            buf_append(out, zeros, pad);
+        }
+    }
 }
 
 /* --- Bayer 8×8 ordered dither, 8bpp coverage → 1bit MSB --------------- */
@@ -356,6 +376,60 @@ static void rgb_to_cmyk_planes(const uint8_t *src, unsigned src_stride,
             k[idx] = k_v;
         }
     }
+}
+
+/* Convert RGB/RGBA luminance to K coverage for a forced monochrome job. */
+static void rgb_to_k_plane(const uint8_t *src, unsigned src_stride,
+                           unsigned w, unsigned h, unsigned channels,
+                           uint8_t *k)
+{
+    for (unsigned yy = 0; yy < h; yy++) {
+        const uint8_t *row = src + (size_t)yy * src_stride;
+        for (unsigned xx = 0; xx < w; xx++) {
+            unsigned r = row[xx * channels + 0];
+            unsigned g = row[xx * channels + 1];
+            unsigned b = row[xx * channels + 2];
+            unsigned luminance = (77u * r + 150u * g + 29u * b + 128u) >> 8;
+            k[(size_t)yy * w + xx] = (uint8_t)(255u - luminance);
+        }
+    }
+}
+
+/* Approximate CMYK to monochrome while preserving both black text and
+ * coloured objects. Inputs and output are ink coverage (0=none, 255=solid). */
+static void cmyk_to_k_plane(const uint8_t *src, unsigned src_stride,
+                            unsigned w, unsigned h, uint8_t *k)
+{
+    for (unsigned yy = 0; yy < h; yy++) {
+        const uint8_t *row = src + (size_t)yy * src_stride;
+        for (unsigned xx = 0; xx < w; xx++) {
+            unsigned c = row[xx * 4 + 0];
+            unsigned m = row[xx * 4 + 1];
+            unsigned y = row[xx * 4 + 2];
+            unsigned black = row[xx * 4 + 3];
+            unsigned chroma = (77u * c + 150u * m + 29u * y + 128u) >> 8;
+            unsigned coverage = black + chroma;
+            k[(size_t)yy * w + xx] = (uint8_t)(coverage > 255u ? 255u : coverage);
+        }
+    }
+}
+
+static uint8_t *rotate_raster_180(const uint8_t *src, unsigned stride,
+                                  unsigned w, unsigned h, unsigned pixel_bytes)
+{
+    size_t total = (size_t)stride * h;
+    uint8_t *dst = calloc(1, total);
+    if (!dst)
+        return NULL;
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < w; x++) {
+            const uint8_t *sp = src + (size_t)y * stride + (size_t)x * pixel_bytes;
+            uint8_t *dp = dst + (size_t)(h - 1u - y) * stride +
+                          (size_t)(w - 1u - x) * pixel_bytes;
+            memcpy(dp, sp, pixel_bytes);
+        }
+    }
+    return dst;
 }
 
 /* --- Per-plane worker for parallel halftone + JBIG -------------------- */
@@ -454,7 +528,27 @@ static void planes_free(planes_t *p)
 
 /* --- Header writers -------------------------------------------------- */
 
-static void write_gjet(FILE *out, const char *user, const char *title)
+/* NSCalendarDate(DestinyDate)::destinyDate from the macOS filter. This is a
+ * DOS-like local date/time packed into one 32-bit value. Ricoh deliberately
+ * keeps only six year bits, so mirror that quirk exactly. */
+static uint32_t ddst_datetime_now(void)
+{
+    time_t now = time(NULL);
+    struct tm local;
+    if (now == (time_t)-1 || localtime_r(&now, &local) == NULL)
+        return 0x08800000u; /* 1980-01-01 00:00:00 */
+
+    unsigned year = (unsigned)(local.tm_year + 1900);
+    if (year < 1980) year = 1980;
+    return (((uint32_t)(local.tm_sec / 2) & 0x1fu)      ) |
+           (((uint32_t)local.tm_min       & 0x3fu) <<  5) |
+           (((uint32_t)local.tm_hour      & 0x1fu) << 11) |
+           (((uint32_t)(year - 1980)      & 0x3fu) << 16) |
+           (((uint32_t)(local.tm_mon + 1) & 0x0fu) << 23) |
+           (((uint32_t)local.tm_mday      & 0x1fu) << 27);
+}
+
+static void write_gjet(FILE *out, const char *title, const char *user_code)
 {
     uint8_t buf[GJET_LEN] = {0};
     memcpy(buf + 0x00, MAGIC_GJET, 4);
@@ -466,13 +560,14 @@ static void write_gjet(FILE *out, const char *user, const char *title)
     memcpy(buf + 0x08, host, strnlen(host, 64));
     memcpy(buf + 0x48, title ? title : "Document",
            strnlen(title ? title : "Document", 64));
-    memcpy(buf + 0x98, user ? user : "lp",
-           strnlen(user ? user : "lp", 16));
+    /* This is Ricoh's optional accounting code, not the Unix login. */
+    if (user_code)
+        memcpy(buf + 0x98, user_code, strnlen(user_code, 16));
     fwrite(buf, 1, GJET_LEN, out);
 }
 
 static void write_gdij(FILE *out, unsigned copies, int color,
-                       int duplex, int collate)
+                       int duplex, int collate, const char *title)
 {
     uint8_t buf[GDIJ_LEN] = {0};
     memcpy(buf + 0x00, MAGIC_GDIJ, 4);
@@ -492,7 +587,7 @@ static void write_gdij(FILE *out, unsigned copies, int color,
     buf[0x10] = duplex ? 0x02 : 0x00;
     buf[0x11] = collate ? 0x08 : 0x00;
     put_be16(buf + 0x12, 0x00A8);
-    put_be32(buf + 0x14, (uint32_t)getpid());
+    put_be32(buf + 0x14, ddst_datetime_now());
     buf[0x18] = color ? 0x01 : 0x00;
     /* 0x20/0x21: the macOS filter sets AH=0x01, AL=ditherBPP-1, byte-swaps
      * (rolw) then stores little-endian (disasm_trace.txt 478-484), so the
@@ -504,17 +599,16 @@ static void write_gdij(FILE *out, unsigned copies, int color,
     buf[0x22] = 0x00;
     buf[0x23] = 0x02;
 
-    char host[64] = {0};
-    if (gethostname(host, sizeof(host) - 1) != 0)
-        strncpy(host, "localhost", sizeof(host) - 1);
-    memcpy(buf + 0x38, host, strnlen(host, 64));
+    /* szFileName in the original structure: the CUPS document/job title. */
+    const char *name = title ? title : "Document";
+    memcpy(buf + 0x38, name, strnlen(name, 64));
     fwrite(buf, 1, GDIJ_LEN, out);
 }
 
 static void write_gdip(FILE *out, unsigned width, unsigned height,
                        int color, uint8_t media_code, uint8_t tray_code, uint8_t paper_type,
                        int duplex, unsigned page_index, unsigned band_count,
-                       unsigned page_w_points, unsigned page_h_points)
+                       uint32_t paper_w_microns, uint32_t paper_h_microns)
 {
     uint8_t buf[GDIP_LEN] = {0};
     memcpy(buf + 0x00, MAGIC_GDIP, 4);
@@ -527,26 +621,20 @@ static void write_gdip(FILE *out, unsigned width, unsigned height,
     put_be16(buf + 0x0E, (uint16_t)height);
     buf[0x20] = color ? 0x04 : 0x01;
     
-    /* Face marker (0x21) and side index (0x22) replicate the macOS filter
-     * exactly (startPage, disasm_trace.txt lines 656-688). There r15 is the
-     * 1-based CUPS page number; page_index is 0-based, so cups_page = +1.
-     *   simplex: face 0x01, side = cups_page.
-     *   duplex : face = (cups_page even) ? 0x05 : 0x0D;
-     *            side = (cups_page odd) ? cups_page-1 : cups_page+1  (pair-swapped,
-     *            NOT monotonic — e.g. pages 1,2,3,4 -> sides 0,3,2,5). */
-    unsigned cups_page = page_index + 1;
+    /* RasterFilter::run passes a zero-based page index to startPage. Duplex
+     * side identifiers are pair-swapped: 0,1,2,3 -> 1,0,3,2. */
     if (duplex) {
-        buf[0x21] = (cups_page % 2 == 0) ? 0x05 : 0x0D;
-        unsigned side = (cups_page & 1u) ? (cups_page - 1) : (cups_page + 1);
+        buf[0x21] = (page_index & 1u) ? 0x0D : 0x05;
+        unsigned side = (page_index & 1u) ? (page_index - 1) : (page_index + 1);
         put_be16(buf + 0x22, (uint16_t)side);
     } else {
         buf[0x21] = 0x01;
-        put_be16(buf + 0x22, (uint16_t)cups_page);
+        put_be16(buf + 0x22, (uint16_t)page_index);
     }
     
     put_be16(buf + 0x36, (uint16_t)band_count);
-    put_be32(buf + 0x38, page_w_points);
-    put_be32(buf + 0x3C, page_h_points);
+    put_be32(buf + 0x38, paper_w_microns);
+    put_be32(buf + 0x3C, paper_h_microns);
     fwrite(buf, 1, GDIP_LEN, out);
 }
 
@@ -611,7 +699,6 @@ int main(int argc, char *argv[])
         fputs("Usage: rastertoddst job-id user title copies options [filename]\n", stderr);
         return 1;
     }
-    const char *user  = argv[2];
     const char *title = argv[3];
     const char *opts  = argv[5];
 
@@ -651,6 +738,10 @@ int main(int argc, char *argv[])
     int duplex = duplex_s[0] && strcasecmp(duplex_s, "None") != 0 &&
                  strcasecmp(duplex_s, "false") != 0;
 
+    char tumble_s[16];
+    opt_value(opts, "Tumble", tumble_s, sizeof(tumble_s));
+    int tumble = (strcasecmp(tumble_s, "true") == 0);
+
     char collate_s[16];
     opt_value(opts, "Collate", collate_s, sizeof(collate_s));
     int collate = (strcasecmp(collate_s, "true") == 0);
@@ -661,8 +752,13 @@ int main(int argc, char *argv[])
                      (strcasecmp(colormodel, "Mono") == 0) ||
                      (strcasecmp(colormodel, "Black") == 0);
 
+    char user_code[17];
+    opt_value(opts, "UserCode", user_code, sizeof(user_code));
+
     int sent_job_headers = 0;
     unsigned page_index = 0;
+    char *pending_duplex_page = NULL;
+    size_t pending_duplex_size = 0;
 
     cups_page_header2_t hdr;
     while (cupsRasterReadHeader2(ras, &hdr)) {
@@ -688,11 +784,32 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        /* With DestinyFlipDuplex enabled, the Mac driver rotates the second
+         * side of each portrait long-edge pair by 180 degrees. */
+        unsigned pixel_bytes = bpp / 8u;
+        if (duplex && !tumble && (page_index & 1u) &&
+            (pixel_bytes == 1u || pixel_bytes == 3u || pixel_bytes == 4u)) {
+            uint8_t *rotated = rotate_raster_180(raster, bpl, w, h, pixel_bytes);
+            if (!rotated) {
+                fputs("rastertoddst: out of memory rotating duplex side\n", stderr);
+                free(raster);
+                return 1;
+            }
+            free(raster);
+            raster = rotated;
+        }
+
         /* Separate into 8bpp coverage planes. */
         planes_t planes;
         planes_alloc(&planes, w, h, color);
 
-        if (color && cs == CUPS_CSPACE_CMYK && bpp == 32) {
+        if (!color && cs == CUPS_CSPACE_CMYK && bpp == 32) {
+            cmyk_to_k_plane(raster, bpl, w, h, planes.k);
+        } else if (!color && (cs == CUPS_CSPACE_RGB || cs == CUPS_CSPACE_SRGB) && bpp == 24) {
+            rgb_to_k_plane(raster, bpl, w, h, 3, planes.k);
+        } else if (!color && cs == CUPS_CSPACE_RGBA && bpp == 32) {
+            rgb_to_k_plane(raster, bpl, w, h, 4, planes.k);
+        } else if (color && cs == CUPS_CSPACE_CMYK && bpp == 32) {
             extract_channel(raster, bpl, w, h, 4, 0, planes.c);
             extract_channel(raster, bpl, w, h, 4, 1, planes.m);
             extract_channel(raster, bpl, w, h, 4, 2, planes.y);
@@ -702,8 +819,8 @@ int main(int argc, char *argv[])
                                planes.c, planes.m, planes.y, planes.k);
         } else if (cs == CUPS_CSPACE_K && bpp == 8) {
             extract_channel(raster, bpl, w, h, 1, 0, planes.k);
-        } else if (cs == CUPS_CSPACE_W && bpp == 8) {
-            /* CUPS_CSPACE_W: 0 = black, 255 = white. Invert to coverage. */
+        } else if ((cs == CUPS_CSPACE_W || cs == CUPS_CSPACE_SW) && bpp == 8) {
+            /* W/SW: 0 = black, 255 = white. Invert to K coverage. */
             for (size_t i = 0; i < (size_t)w * h; i++) {
                 size_t y = i / w, x = i % w;
                 planes.k[i] = (uint8_t)(255u - raster[y * bpl + x]);
@@ -732,20 +849,38 @@ int main(int argc, char *argv[])
         }
         free(raster);
 
-        /* Pad width to multiple of 32 pixels (4 bytes) for JBIG alignment. */
-        unsigned pad_w = (w + 31u) & ~31u;
+        /* The Mac filter rounds the 1-bit dither width to 128 bits before
+         * compression. With our fixed 1 bpp output this is 128 pixels. */
+        unsigned pad_w = (w + 127u) & ~127u;
 
         /* Emit headers on first page. */
         if (!sent_job_headers) {
-            write_gjet(stdout, user, title);
             write_gdij(stdout, hdr.NumCopies ? hdr.NumCopies : 1,
-                       color, duplex, collate);
+                       color, duplex, collate, title);
+            write_gjet(stdout, title, user_code);
             sent_job_headers = 1;
+        }
+
+        /* Ricoh's duplex engine expects the second side of a pair before the
+         * first one. Buffer original pages 1,3,...; after encoding pages
+         * 2,4,... send the current page followed by its buffered mate. */
+        char *page_data = NULL;
+        size_t page_size = 0;
+        FILE *page_out = stdout;
+        if (duplex) {
+            page_out = open_memstream(&page_data, &page_size);
+            if (!page_out) {
+                fprintf(stderr, "rastertoddst: open_memstream failed: %s\n",
+                        strerror(errno));
+                return 1;
+            }
         }
 
         unsigned band_count = (h + BAND_HEIGHT - 1) / BAND_HEIGHT;
         unsigned page_w_points = (unsigned)hdr.cupsPageSize[0];
         unsigned page_h_points = (unsigned)hdr.cupsPageSize[1];
+        unsigned paper_w_points = hdr.PageSize[0] ? hdr.PageSize[0] : page_w_points;
+        unsigned paper_h_points = hdr.PageSize[1] ? hdr.PageSize[1] : page_h_points;
         /* Prefer the media code matching this page's actual geometry so a
          * mixed-size job feeds the right size on each page; fall back to the
          * job-level PageSize option when the geometry is unrecognised. */
@@ -754,9 +889,10 @@ int main(int argc, char *argv[])
         uint8_t tray_code = tray_name[0] ? tray_code_for(tray_name) : cups_media_position_to_tray(hdr.MediaPosition);
         uint8_t paper_type = type_name[0] ? paper_type_code_for(type_name) : cups_media_type_to_paper_type(hdr.cupsMediaType);
 
-        write_gdip(stdout, pad_w, h, color, media, tray_code, paper_type,
+        write_gdip(page_out, pad_w, h, color, media, tray_code, paper_type,
                    duplex, page_index, band_count,
-                   page_w_points, page_h_points);
+                   points_to_microns(paper_w_points),
+                   points_to_microns(paper_h_points));
 
         /* Encode each band. Four CMYK planes are independent so we
          * halftone + JBIG-encode them in parallel using one thread
@@ -799,17 +935,17 @@ int main(int argc, char *argv[])
             /* Workers are indexed K=0, Y=1, M=2, C=3. */
             int first = (band == 0);
             int last  = (band == band_count - 1);
-            write_gdib(stdout,
+            write_gdib(page_out,
                        (uint32_t)workers[0].out.size,
                        color ? (uint32_t)workers[1].out.size : 0,
                        color ? (uint32_t)workers[2].out.size : 0,
                        color ? (uint32_t)workers[3].out.size : 0,
                        pad_w, bh, first, last, last);
-            fwrite(workers[0].out.data, 1, workers[0].out.size, stdout);
+            fwrite(workers[0].out.data, 1, workers[0].out.size, page_out);
             if (color) {
-                fwrite(workers[1].out.data, 1, workers[1].out.size, stdout);
-                fwrite(workers[2].out.data, 1, workers[2].out.size, stdout);
-                fwrite(workers[3].out.data, 1, workers[3].out.size, stdout);
+                fwrite(workers[1].out.data, 1, workers[1].out.size, page_out);
+                fwrite(workers[2].out.data, 1, workers[2].out.size, page_out);
+                fwrite(workers[3].out.data, 1, workers[3].out.size, page_out);
             }
         }
 
@@ -819,8 +955,38 @@ int main(int argc, char *argv[])
         }
         planes_free(&planes);
 
+        if (duplex) {
+            if (fclose(page_out) != 0) {
+                fputs("rastertoddst: failed to finish buffered duplex page\n", stderr);
+                free(page_data);
+                free(pending_duplex_page);
+                return 1;
+            }
+            if ((page_index & 1u) == 0) {
+                free(pending_duplex_page);
+                pending_duplex_page = page_data;
+                pending_duplex_size = page_size;
+            } else {
+                fwrite(page_data, 1, page_size, stdout);
+                fwrite(pending_duplex_page, 1, pending_duplex_size, stdout);
+                free(page_data);
+                free(pending_duplex_page);
+                pending_duplex_page = NULL;
+                pending_duplex_size = 0;
+            }
+        }
+
         fprintf(stderr, "PAGE: %u 1\n", page_index + 1);
         page_index++;
+    }
+
+    if (pending_duplex_page) {
+        /* A future revision should synthesize the blank partner exactly like
+         * GDIFilter::insertBlankPage. Do not silently drop the user's page. */
+        fputs("WARNING: odd duplex job has no synthetic blank back side; "
+              "sending the final page without reordering\n", stderr);
+        fwrite(pending_duplex_page, 1, pending_duplex_size, stdout);
+        free(pending_duplex_page);
     }
 
     if (sent_job_headers)

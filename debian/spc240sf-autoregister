@@ -27,8 +27,13 @@ if [ -z "$URI" ]; then
     exit 0
 fi
 
-# Already registered?
+# Refresh an existing queue too: CUPS copies the model PPD into /etc/cups/ppd,
+# so merely replacing /usr/share/cups/model does not update queue settings.
 if lpstat -v 2>/dev/null | grep -q "device for $QUEUE:"; then
+    lpadmin -p "$QUEUE" -E -v "$URI" -P "$PPD" \
+        -o printer-is-shared=false -o printer-error-policy=retry-current-job \
+        || true
+    logger -t spc240sf-autoregister "refreshed $QUEUE -> $URI"
     exit 0
 fi
 

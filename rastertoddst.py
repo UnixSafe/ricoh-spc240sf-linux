@@ -11,8 +11,8 @@ CUPS invokes filters as::
 
     rastertoddst job-id user title copies options [filename]
 
-This filter only consumes argv for the GJET header user/title fields; the
-actual raster comes from stdin.
+The Unix login is not copied to Ricoh's accounting field. Set the explicit
+``UserCode=...`` option only when printer accounting requires it.
 
 The DDST format is documented in ``DDST_FORMAT.md`` next to this file,
 based on reverse engineering of the macOS RicohAficioSPC240SFFilter and
@@ -22,11 +22,13 @@ its libDJZModule.dylib.
 from __future__ import annotations
 
 import os
+import io
 import socket
 import struct
 import subprocess
+import shutil
 import sys
-import tempfile
+import time
 from typing import BinaryIO
 
 # Sentinel magic numbers — stored as 4 ASCII bytes in stream order.
@@ -194,6 +196,14 @@ def cups_media_type_to_paper_type(cupsMediaType: int) -> int:
     return 0x01  # Plain
 
 
+def points_to_microns(points: int) -> int:
+    """Match the macOS point -> float micrometre conversion."""
+    # Pack/unpack forces IEEE-754 single precision before truncation.
+    value = (float(points) / 72.0) * 25.4 * 1000.0
+    value_f32 = struct.unpack("f", struct.pack("f", value))[0]
+    return int(value_f32)
+
+
 # --- CUPS raster parser -----------------------------------------------------
 
 CUPS_RASTER_MAGIC_V2_BE = b"RaS2"
@@ -359,12 +369,15 @@ def jbig_encode(plane_bits: bytes, width: int, height: int) -> bytes:
     # We use pbmtojbg in a subprocess. -s 256, -p 0x40 (DPLAST), -o 0x03
     # (SMID|ILEAVE), -q to disable any progressive/diff layers, -m 0 to match C filter.
     cmd = ["pbmtojbg", "-q", "-s", "256", "-p", "64", "-o", "3", "-m", "0"]
-    import shutil
     if not shutil.which("pbmtojbg"):
         script_dir = os.path.dirname(os.path.abspath(__file__))
         local_pbm = os.path.join(script_dir, "jbigkit-2.1", "pbmtools", "pbmtojbg")
         if os.path.exists(local_pbm):
             cmd[0] = local_pbm
+        else:
+            raise RuntimeError(
+                "pbmtojbg not found (install the optional jbigkit-bin package)"
+            )
 
     proc = subprocess.Popen(
         cmd,
@@ -376,12 +389,16 @@ def jbig_encode(plane_bits: bytes, width: int, height: int) -> bytes:
     if proc.returncode != 0:
         sys.stderr.write(f"ERROR: pbmtojbg failed: {err.decode(errors='replace')}\n")
         raise RuntimeError("pbmtojbg failed")
+    # Ricoh's djz_Compress pads the BID (after the 20-byte BIH) to a
+    # multiple of 32 bytes and advertises that padded length in GDIB.
+    if len(out) > 20:
+        out += b"\0" * (-(len(out) - 20) % 32)
     return out
 
 
 # --- DDST writers -----------------------------------------------------------
 
-def write_gjet(out: BinaryIO, user: str, title: str) -> None:
+def write_gjet(out: BinaryIO, title: str, user_code: str = "") -> None:
     buf = bytearray(GJET_LEN)
     buf[0:4] = MAGIC_GJET
     struct.pack_into(">I", buf, 4, GJET_LEN)
@@ -389,18 +406,33 @@ def write_gjet(out: BinaryIO, user: str, title: str) -> None:
     buf[8:8 + 64] = host.encode("ascii", "replace")[:64].ljust(64, b"\0")
     buf[0x48:0x48 + 64] = title.encode("ascii", "replace")[:64].ljust(64, b"\0")
     # 0x88..0x97 reserved
-    buf[0x98:0x98 + 16] = user.encode("ascii", "replace")[:16].ljust(16, b"\0")
+    # Ricoh accounting code, not the CUPS/Unix user name.
+    buf[0x98:0x98 + 16] = user_code.encode("ascii", "replace")[:16].ljust(16, b"\0")
     out.write(buf)
 
 
-def write_gdij(out: BinaryIO, page: dict, ditherBitHeight: int, color: bool,
+def _ddst_datetime_now() -> int:
+    """Return the macOS driver's DOS-like packed local date/time."""
+    now = time.localtime()
+    year = max(now.tm_year, 1980)
+    return (
+        ((now.tm_sec // 2) & 0x1F)
+        | ((now.tm_min & 0x3F) << 5)
+        | ((now.tm_hour & 0x1F) << 11)
+        | (((year - 1980) & 0x3F) << 16)
+        | ((now.tm_mon & 0x0F) << 23)
+        | ((now.tm_mday & 0x1F) << 27)
+    )
+
+
+def write_gdij(out: BinaryIO, page: dict, title: str, color: bool,
                ditherBPP: int, duplex: bool, collate: bool) -> None:
     buf = bytearray(GDIJ_LEN)
     buf[0:4] = MAGIC_GDIJ
     struct.pack_into(">I", buf, 4, GDIJ_LEN)
     buf[8] = 0x00
     buf[9] = 0x64  # format version
-    struct.pack_into(">H", buf, 0x0A, ditherBitHeight & 0xFFFF)
+    struct.pack_into(">H", buf, 0x0A, (page.get("NumCopies") or 1) & 0xFFFF)
     # 0x10 = duplex byte (0x00 simplex, 0x02 duplex);
     # 0x11 = collate byte (0x00 off, 0x08 on). Ground truth: macOS startPage
     # (disasm_trace.txt 425-446) — simplex stores 0x00 at 0x10 (the 0x08 in the
@@ -408,7 +440,7 @@ def write_gdij(out: BinaryIO, page: dict, ditherBitHeight: int, color: bool,
     buf[0x10] = 0x02 if duplex else 0x00
     buf[0x11] = 0x08 if collate else 0x00
     struct.pack_into(">H", buf, 0x12, 0x00A8)
-    struct.pack_into(">I", buf, 0x14, os.getpid() & 0xFFFFFFFF)
+    struct.pack_into(">I", buf, 0x14, _ddst_datetime_now())
     buf[0x18] = 0x01 if color else 0x00
     # 0x20/0x21: macOS sets AH=0x01, AL=ditherBPP-1, byte-swaps, stores LE
     # (disasm 478-484) -> file bytes [0x01, ditherBPP-1]. NOT a big-endian word.
@@ -418,8 +450,8 @@ def write_gdij(out: BinaryIO, page: dict, ditherBitHeight: int, color: bool,
     # -> file bytes [0x00, 0x02].
     buf[0x22] = 0x00
     buf[0x23] = 0x02
-    host = socket.gethostname() or "localhost"
-    buf[0x38:0x38 + 64] = host.encode("ascii", "replace")[:64].ljust(64, b"\0")
+    name = title or "Document"
+    buf[0x38:0x38 + 64] = name.encode("ascii", "replace")[:64].ljust(64, b"\0")
     out.write(buf)
 
 
@@ -435,23 +467,21 @@ def write_gdip(out: BinaryIO, page: dict, page_width: int, page_height: int,
     struct.pack_into(">H", buf, 0x0C, page_width & 0xFFFF)
     struct.pack_into(">H", buf, 0x0E, page_height & 0xFFFF)
     buf[0x20] = 0x04 if color else 0x01
-    # Replicate the macOS filter exactly (startPage, disasm_trace.txt 656-688).
-    # r15 is the 1-based CUPS page number; page_index is 0-based -> +1.
-    #   simplex: face 0x01, side = cups_page.
-    #   duplex : face = 0x05 (even) / 0x0D (odd); side pair-swapped, not monotonic.
-    cups_page = page_index + 1
+    # RasterFilter::run passes a zero-based index to startPage. Duplex side
+    # identifiers are pair-swapped: 0,1,2,3 -> 1,0,3,2.
     if duplex:
-        buf[0x21] = 0x05 if (cups_page % 2 == 0) else 0x0D
-        side = (cups_page - 1) if (cups_page & 1) else (cups_page + 1)
+        buf[0x21] = 0x0D if (page_index & 1) else 0x05
+        side = (page_index - 1) if (page_index & 1) else (page_index + 1)
         struct.pack_into(">H", buf, 0x22, side & 0xFFFF)
     else:
         buf[0x21] = 0x01
-        struct.pack_into(">H", buf, 0x22, cups_page & 0xFFFF)
+        struct.pack_into(">H", buf, 0x22, page_index & 0xFFFF)
     struct.pack_into(">H", buf, 0x36, band_count & 0xFFFF)
-    # 0x38: float-to-int of cupsPageSize[0] (printable area in points).
-    pw, ph = page["cupsPageSize"]
-    struct.pack_into(">I", buf, 0x38, int(pw) & 0xFFFFFFFF)
-    struct.pack_into(">I", buf, 0x3C, int(ph) & 0xFFFFFFFF)
+    # Physical paper dimensions in micrometres, converted from integer CUPS
+    # PageSize points exactly like the macOS filter.
+    pw, ph = page["PageSize"]
+    struct.pack_into(">I", buf, 0x38, points_to_microns(pw) & 0xFFFFFFFF)
+    struct.pack_into(">I", buf, 0x3C, points_to_microns(ph) & 0xFFFFFFFF)
     out.write(buf)
 
 
@@ -498,7 +528,7 @@ def split_planes(page: dict) -> dict[str, bytes]:
         else:
             raise ValueError(f"unsupported K bpp: {bpp}")
         return {"K": plane}
-    if cs == 0:  # W = white (lighter = higher value, like grayscale)
+    if cs in (0, 18):  # W/sGray = luminance (lighter = higher value)
         if bpp == 8:
             white = _extract_chunky(raster, bpl, w, h, 1, 0)
             # Convert W to K coverage by inversion.
@@ -585,6 +615,7 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
 
     sent_job_headers = False
     pages_written = 0
+    pending_duplex_page: bytes | None = None
     media_name = _option(options, "PageSize", "")
     if not media_name:
         media_name = _option(options, "media", "A4")
@@ -603,15 +634,19 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
     # Case-insensitive to match the C filter's strcasecmp (byte-parity).
     duplex_s = _option(options, "Duplex", "None")
     duplex = duplex_s.lower() not in ("none", "", "false")
+    tumble = _option(options, "Tumble", "false").lower() == "true"
     collate = _option(options, "Collate", "").lower() == "true"
     forced_mono = _option(options, "ColorModel", "").lower() in ("gray", "mono", "black")
+    user_code = _option(options, "UserCode", "")
 
     for page in reader.pages():
         cs = page["cupsColorSpace"]
         page_is_color = (cs in (1, 2, 6, 19)) and not forced_mono
         planes_data = split_planes(page)
-        if forced_mono and "K" not in planes_data:
-            # Convert to K by averaging CMY.
+        if duplex and not tumble and pages_written % 2 == 1:
+            planes_data = {ch: plane[::-1] for ch, plane in planes_data.items()}
+        if forced_mono and set(planes_data) != {"K"}:
+            # Convert CMYK coverage to K while preserving black and colours.
             c = planes_data.get("C", b"")
             m = planes_data.get("M", b"")
             yp = planes_data.get("Y", b"")
@@ -619,16 +654,19 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
             n = len(k) or len(c) or len(m) or len(yp)
             combined = bytearray(n)
             for i in range(n):
-                vals = [b[i] for b in (c, m, yp, k) if b]
-                combined[i] = min(255, sum(vals))
+                cv = c[i] if c else 0
+                mv = m[i] if m else 0
+                yv = yp[i] if yp else 0
+                kv = k[i] if k else 0
+                chroma = (77 * cv + 150 * mv + 29 * yv + 128) >> 8
+                combined[i] = min(255, kv + chroma)
             planes_data = {"K": bytes(combined)}
 
         width = page["cupsWidth"]
         height = page["cupsHeight"]
 
-        # Pad each plane's width up to a multiple of 32 pixels (4 bytes) so
-        # the JBIG stripes line up with what the firmware expects.
-        padded_width = (width + 31) & ~31
+        # At 1 bpp the Mac filter rounds ditherBitWidth to 128 bits.
+        padded_width = (width + 127) & ~127
         if padded_width != width:
             planes_data = {
                 ch: _pad_plane(p, width, height, padded_width)
@@ -636,18 +674,19 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
             }
 
         if not sent_job_headers:
-            write_gjet(out, user, title)
             write_gdij(
                 out, page,
-                ditherBitHeight=height,
+                title=title,
                 color=page_is_color,
                 ditherBPP=1,
                 duplex=duplex,
                 collate=collate,
             )
+            write_gjet(out, title, user_code)
             sent_job_headers = True
 
         band_count = (height + BAND_HEIGHT - 1) // BAND_HEIGHT
+        page_out: BinaryIO = io.BytesIO() if duplex else out
         # Prefer the media code matching this page's actual geometry (mixed-size
         # jobs); fall back to the job-level PageSize option when unrecognised.
         pw, ph = page["cupsPageSize"]
@@ -657,7 +696,7 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
         paper_type = paper_type_code_for(type_name) if type_name else cups_media_type_to_paper_type(page.get("cupsMediaType", 0))
 
         write_gdip(
-            out, page,
+            page_out, page,
             page_width=padded_width,
             page_height=height,
             color=page_is_color,
@@ -683,7 +722,7 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
             first = band_idx == 0
             last = band_idx == band_count - 1
             write_gdib(
-                out, jbig_planes, padded_width, bh,
+                page_out, jbig_planes, padded_width, bh,
                 first_band=first, last_band=last,
                 last_of_page=last,
             )
@@ -691,9 +730,27 @@ def process(stream: BinaryIO, out: BinaryIO, job_id: str, user: str,
             for ch in ("K", "Y", "M", "C"):
                 payload = jbig_planes.get(ch)
                 if payload:
-                    out.write(payload)
+                    page_out.write(payload)
+
+        if duplex:
+            assert isinstance(page_out, io.BytesIO)
+            encoded_page = page_out.getvalue()
+            if pages_written % 2 == 0:
+                pending_duplex_page = encoded_page
+            else:
+                out.write(encoded_page)
+                assert pending_duplex_page is not None
+                out.write(pending_duplex_page)
+                pending_duplex_page = None
 
         pages_written += 1
+
+    if pending_duplex_page is not None:
+        sys.stderr.write(
+            "WARNING: odd duplex job has no synthetic blank back side; "
+            "sending the final page without reordering\n"
+        )
+        out.write(pending_duplex_page)
 
     if sent_job_headers:
         write_end(out)

@@ -4,9 +4,15 @@ Native C CUPS filter (`rastertoddst`) + PPD + udev auto-registration for
 the Ricoh Aficio SP C240SF color laser MFP on Zorin OS / Ubuntu / Debian.
 
 Reverse-engineered from the macOS RicohAficioSPC240SFFilter binary; the
-SP C240SF speaks a proprietary "DDST" binary protocol with `GJET`,
-`GDIJ`, `GDIP`, `GDIB` headers wrapping per-plane (CMYK) JBIG payloads.
+SP C240SF speaks a proprietary "DDST" binary protocol with `GDIJ`,
+`GJET`, `GDIP`, `GDIB` headers wrapping per-plane (CMYK) JBIG payloads.
 The wire format is documented in [`DDST_FORMAT.md`](DDST_FORMAT.md).
+
+CUPS is the native printing integration on Zorin OS: it supplies the
+raster input, runs this DDST filter, then transports the resulting bytes
+through its USB or network backend. A raw queue/test is useful for sending
+an already generated DDST file byte-for-byte, but does not replace the
+filter in normal desktop printing.
 
 ## Performance
 
@@ -26,16 +32,17 @@ encoding (useful for diagnosing crashes).
 ## One-shot install
 
 ```
-git clone <this repo>
-cd driver_ricoh_linux
+git clone https://github.com/UnixSafe/ricoh-spc240sf-linux.git
+cd ricoh-spc240sf-linux
 sudo ./install.sh                          # auto-detects USB device
 sudo ./install.sh socket://IP:9100         # explicit network URI
 ```
 
 `install.sh` apt-installs the build deps, compiles `rastertoddst`,
-deploys the filter / PPD / udev rule and (optionally) creates the CUPS
-queue. With the printer plugged via USB, the udev rule auto-registers
-the queue on first plug — no `lpadmin` call needed.
+deploys the filter / PPD / udev rule, detects an already connected USB
+SP C240SF and immediately creates or refreshes the `RicohSPC240SF` queue.
+It verifies that the installed binary is the one just built and offers an
+optional test page. The udev helper keeps handling later USB reconnects.
 
 ## Manual install
 
@@ -85,20 +92,33 @@ python3 make_test_raster.py > /tmp/page.raster
 python3 parse_ddst.py /tmp/out.ddst
 ```
 
-Expected: GJET → GDIJ → GDIP → GDIB(K,Y,M,C) → JIDG with consistent
+Expected: GDIJ → GJET → GDIP → GDIB(K,Y,M,C) → JIDG with consistent
 plane sizes and a final JIDG terminator.
+
+For a hardware protocol test, generate and validate the DDST file first,
+then submit that file with raw filtering disabled (for example
+`lp -d RicohSPC240SF -o raw /tmp/out.ddst`). In this case CUPS is only the
+USB/network transport; it must not run `rastertoddst` a second time.
 
 ## Status
 
-* ✅ Wire format cross-checked against the Mac driver's static header layouts.
+* ✅ Wire format and field semantics cross-checked against the Mac driver.
+* ✅ JBIG uses `order=0x03`, `options=0x40`; the BID data following each
+  20-byte BIH is zero-padded to a multiple of 32 bytes as required by the
+  macOS `djz_Compress` path.
 * ✅ Multi-threaded C implementation.
 * ✅ One-shot Zorin OS install + .deb package.
 * ✅ Udev auto-registration on USB plug.
+* ⚠️  Duplex jobs with complete page pairs are supported. Pages are reordered like the macOS
+  driver and long-edge backs are rotated 180°, but an odd final page still
+  lacks the synthetic blank partner used by the vendor driver.
 * ⚠️  Halftoning uses a Bayer 8×8 matrix. The Windows driver ships
   proprietary halftone screens (`gfegs{c,m,y,k}{1,2,4}.bin`) that
   produce nicer output. Print quality is correct but not optimal.
-* ⚠️  Real-hardware testing is required to confirm bit-exact
-  compatibility with the printer's firmware.
+* ✅ A corrected A4 monochrome simplex DDST stream was accepted and printed
+  by the physical USB printer on 2026-07-14.
+* ✅ A4 CMYK colour and two-page long-edge duplex streams were also printed
+  successfully by the physical USB printer on 2026-07-14.
 
 See [`ANALYSE_COMPATIBILITE.md`](ANALYSE_COMPATIBILITE.md) for the
 confirmed corrections, remaining risks, and CUPS diagnostics.
